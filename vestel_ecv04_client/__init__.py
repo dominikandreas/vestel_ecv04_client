@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import logging
 from typing import Optional
 
-import requests
+from aiohttp import CookieJar
 
 from .core import (
     CurrentSelection,
@@ -16,6 +16,10 @@ from .core import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class VestelCommunicationError(RuntimeError):
+    """Raised when the charger cannot provide or accept a valid state."""
 
 
 @dataclass
@@ -39,7 +43,7 @@ class VestelChargerClient:
     """Class to interact with the Vestel Charger."""
 
     config: ECV04ClientConfig
-    cookies: Optional[requests.cookies.RequestsCookieJar] = None
+    cookies: Optional[CookieJar] = None
     _last_state: Optional[PhasesAndCurrent] = None
 
     async def login(self):
@@ -53,14 +57,22 @@ class VestelChargerClient:
             return False
         return True
 
-    async def get_phases_and_current(self) -> Optional[PhasesAndCurrent]:
+    async def get_phases_and_current(self) -> PhasesAndCurrent:
         """Get the current phases and current setting from the charger."""
-        html_content = await query_main_page(self.config.host, self.cookies)
-        if html_content is None:
-            await self.login()
+        for _attempt in range(2):
+            if self.cookies is None and not await self.login():
+                continue
+
             html_content = await query_main_page(self.config.host, self.cookies)
-        self._last_state = get_phases_and_current_selection(html_content)
-        return self._last_state
+            state = get_phases_and_current_selection(html_content)
+            if state is not None:
+                self._last_state = state
+                return state
+
+            # Force a fresh login for the retry; never parse a missing response.
+            self.cookies = None
+
+        raise VestelCommunicationError("Could not read a valid state from the Vestel charger")
 
     async def get_current_state(self) -> Optional[PhasesAndCurrent]:
         """Return the last known state of the charger and try to update it if None."""
@@ -72,7 +84,7 @@ class VestelChargerClient:
         self,
         phases: Optional[PhasesSelection] = None,
         max_current: Optional[CurrentSelection] = None,
-    ):
+    ) -> PhasesAndCurrent:
         """Set the charger's phases and current setting."""
         assert not (
             phases is None and max_current is None
@@ -92,18 +104,20 @@ class VestelChargerClient:
         if not isinstance(max_current, CurrentSelection):
             max_current = CurrentSelection(max_current)
 
-        result = await set_phases_and_current(
-            self.config.host, self.cookies, phases, max_current
-        )
+        for _attempt in range(2):
+            if self.cookies is None and not await self.login():
+                continue
 
-        if result is None:
-            await self.login()
             result = await set_phases_and_current(
                 self.config.host, self.cookies, phases, max_current
             )
-            assert result is not None, "Setting the phases and current failed"
+            if result is not None:
+                self._last_state = result
+                return result
 
-        return result
+            self.cookies = None
+
+        raise VestelCommunicationError("Setting the Vestel phases and current failed")
 
 
 
